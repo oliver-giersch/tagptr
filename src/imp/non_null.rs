@@ -136,7 +136,11 @@ impl<T, const N: usize> TagNonNull<T, N> {
     /// pointer's tag value.
     #[inline]
     pub fn try_compose(ptr: NonNull<T>, tag: usize) -> Result<Self, Null> {
-        Self::try_compose_inner(ptr.as_ptr(), tag)
+        match ptr.as_ptr() as usize & Self::POINTER_MASK {
+            0 => Err(Null(ptr.as_ptr() as usize)),
+            // SAFETY: the pointer's upper bits are non-zero,
+            _ => Ok(unsafe { Self::new_unchecked(TagPtr::compose(ptr.as_ptr(), tag)) }),
+        }
     }
 
     /// Composes a new marked pointer from a raw (non-null) `ptr` and a `tag`
@@ -284,15 +288,6 @@ impl<T, const N: usize> TagNonNull<T, N> {
         let (ptr, tag) = self.decompose();
         (&mut *ptr.as_ptr(), tag)
     }
-
-    #[inline]
-    fn try_compose_inner(ptr: *mut T, tag: usize) -> Result<Self, Null> {
-        match ptr as usize & Self::POINTER_MASK {
-            0 => Err(Null(ptr as usize)),
-            // SAFETY: the pointer's upper bits are non-zero,
-            _ => Ok(unsafe { Self::new_unchecked(TagPtr::compose(ptr, tag)) }),
-        }
-    }
 }
 
 /********** impl Debug ****************************************************************************/
@@ -312,7 +307,7 @@ impl<T, const N: usize> fmt::Pointer for TagNonNull<T, N> {
 impl<T, const N: usize> From<&T> for TagNonNull<T, N> {
     #[inline]
     fn from(reference: &T) -> Self {
-        Self { inner: NonNull::from(reference), _marker: PhantomData }
+        Self::compose(NonNull::from(reference), 0)
     }
 }
 
@@ -321,7 +316,7 @@ impl<T, const N: usize> From<&T> for TagNonNull<T, N> {
 impl<T, const N: usize> From<&mut T> for TagNonNull<T, N> {
     #[inline]
     fn from(reference: &mut T) -> Self {
-        Self { inner: NonNull::from(reference), _marker: PhantomData }
+        Self::compose(NonNull::from(reference), 0)
     }
 }
 
@@ -360,7 +355,7 @@ impl<T, const N: usize> TryFrom<*mut T> for TagNonNull<T, N> {
 
     #[inline]
     fn try_from(ptr: *mut T) -> Result<Self, Self::Error> {
-        Self::try_compose_inner(ptr, 0)
+        Self::try_from(TagPtr::new(ptr))
     }
 }
 
@@ -382,7 +377,11 @@ impl<T, const N: usize> TryFrom<TagPtr<T, N>> for TagNonNull<T, N> {
 
     #[inline]
     fn try_from(ptr: TagPtr<T, N>) -> Result<Self, Self::Error> {
-        Self::try_from(ptr.into_raw())
+        match ptr.into_usize() & Self::POINTER_MASK {
+            0 => Err(Null(ptr.into_usize())),
+            // SAFETY: the pointer's upper bits are non-zero,
+            _ => Ok(unsafe { Self::new_unchecked(ptr) }),
+        }
     }
 }
 
@@ -399,9 +398,12 @@ impl<T, const N: usize> TryFrom<NonNull<T>> for TagNonNull<T, N> {
 
 #[cfg(test)]
 mod tests {
-    use core::ptr::NonNull;
+    use core::{
+        convert::TryFrom,
+        ptr::{self, NonNull},
+    };
 
-    use crate::Null;
+    use crate::{Null, TagPtr};
 
     type TagNonNull = crate::TagNonNull<i32, 2>;
 
@@ -428,5 +430,67 @@ mod tests {
         let ptr = NonNull::new(0b11 as *mut i32).unwrap();
         let res = TagNonNull::try_compose(ptr, 0b11);
         assert_eq!(res, Err(Null(0b11)));
+    }
+
+    #[test]
+    fn test_from_ref() {
+        let mut val = 1;
+        let expected = NonNull::from(&val);
+        assert_eq!(TagNonNull::from(&val).decompose(), (expected, 0));
+        assert_eq!(TagNonNull::from(&mut val).decompose(), (expected, 0));
+
+        #[repr(align(4))]
+        struct AlignedZst;
+        let mut boxed = std::boxed::Box::new(AlignedZst);
+        assert_eq!(
+            crate::TagNonNull::<AlignedZst, 2>::from(&*boxed).decompose(),
+            (NonNull::dangling(), 0)
+        );
+        assert_eq!(
+            crate::TagNonNull::<AlignedZst, 2>::from(&mut *boxed).decompose(),
+            (NonNull::dangling(), 0)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "argument `ptr` is mis-aligned for `N` tag bits")]
+    fn test_from_ref_dangling_zst() {
+        let boxed = std::boxed::Box::new(());
+        assert_eq!((&*boxed) as *const () as usize, 1);
+        let _ = crate::TagNonNull::<(), 1>::from(&*boxed);
+    }
+
+    #[test]
+    #[should_panic(expected = "argument `ptr` is mis-aligned for `N` tag bits")]
+    fn test_from_mut_dangling_zst() {
+        let mut boxed = std::boxed::Box::new(());
+        assert_eq!((&*boxed) as *const () as usize, 1);
+        let _ = crate::TagNonNull::<(), 1>::from(&mut *boxed);
+    }
+
+    #[test]
+    fn test_new_and_try_from_marked() {
+        let mut val = 42;
+        let expected = NonNull::from(&mut val);
+        let marked = TagPtr::compose(&mut val, 0b11);
+
+        let non_null = TagNonNull::new(marked).unwrap();
+        assert_eq!(non_null.decompose(), (expected, 0b11));
+        assert_eq!(TagNonNull::try_from(marked).unwrap().decompose(), (expected, 0b11));
+        assert_eq!(
+            TagNonNull::try_from(non_null.into_raw()).unwrap().decompose(),
+            (expected, 0b11)
+        );
+        assert_eq!(TagNonNull::try_from(marked.into_raw()).unwrap().decompose(), (expected, 0b11));
+        assert_eq!(
+            TagNonNull::try_from(marked.into_raw() as *const i32).unwrap().decompose(),
+            (expected, 0b11)
+        );
+
+        assert_eq!(TagNonNull::new(TagPtr::null()), Err(Null(0)));
+        assert_eq!(TagNonNull::new(TagPtr::compose(ptr::null_mut(), 0b10)), Err(Null(0b10)));
+        assert_eq!(TagNonNull::try_from(0b11 as *mut i32), Err(Null(0b11)));
+        assert_eq!(TagNonNull::try_from(0b11 as *const i32), Err(Null(0b11)));
+        assert_eq!(TagNonNull::try_from(NonNull::new(0b11 as *mut i32).unwrap()), Err(Null(0b11)));
     }
 }
