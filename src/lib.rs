@@ -18,8 +18,9 @@
 //! (e.g., not packed).
 //! For instance, pointers to types with an alignment of 2 (2^1) bytes (e.g.,
 //! `u16`) never use the first of their lower bits (i.e., it is always zero),
-//! pointers to types with an alignment of 8 (2^3) bytes such as `u64` never
-//! use their 3 lowest bits and so on.
+//! pointers to types with an alignment of 8 (2^3) bytes never use their 3
+//! lowest bits and so on. Alignment can vary by target. For example, a
+//! `u64` may be aligned to 4 bytes on 32-bit x86, leaving only 2 tag bits.
 //! Great care must be taken at all times to avoid over- or underflows in the
 //! usually highly restricted range of valid tags for common tag sizes when
 //! doing arithmetic operations.
@@ -28,7 +29,7 @@
 //! undefined behavior when dereferencing these pointers.
 //!
 //! Constructing a type such as `TagPtr<u64, 4>` is hence usually a user error,
-//! since a pointer to a `u64` has only 3 unused bits.
+//! since even an 8-byte aligned `u64` guarantees only 3 unused bits.
 //! The resulting type would consider the first actual bit of the pointer to be
 //! part of its tag and return a potentially corrupted pointer in methods such
 //! as [`decompose`][TagPtr::decompose].
@@ -36,9 +37,9 @@
 //! used to explicitly check for or assert this property.
 //! There is, however, one exception where using an otherwise ill-formed tag
 //! pointer type is valid:
-//! After composing a well-formed tag pointer instance (e.g., `TagPtr<u64, 3>`)
+//! After composing a well-formed tag pointer instance (e.g., `TagPtr<u64, 1>`)
 //! it is valid to [`cast`][TagPtr::cast] it to a type with a smaller alignment
-//! and the same number of tag bits such as `TagPtr<(), 3>` for the purpose of
+//! and the same number of tag bits such as `TagPtr<(), 1>` for the purpose of
 //! type-erasure.
 //!
 //! # Example
@@ -46,7 +47,7 @@
 //! Storing a boolean status flag alongside the pointer to a mutable `u64`:
 //!
 //! ```
-//! type TagPtr = tagptr::TagPtr<u64, 3>;
+//! type TagPtr = tagptr::TagPtr<u64, 1>;
 //!
 //! let mut val = 0xCAFE;
 //! let is_ok = true;
